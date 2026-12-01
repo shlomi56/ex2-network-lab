@@ -122,6 +122,9 @@ def test_proxy_forwards_and_caches():
     assert r1["ok"] and abs(r1["result"] - 4) < 1e-9
     assert r2["ok"] and abs(r2["result"] - 4) < 1e-9
     assert r3["ok"] and abs(r3["result"] - 5) < 1e-9
+    # The second identical request must be answered by the proxy's own cache.
+    assert r2["meta"]["from_cache"] is True
+    assert r2["meta"]["served_by"] == "proxy"
 
 
 if __name__ == "__main__":

@@ -72,10 +72,18 @@ def recv_line(sock: socket.socket, buf: bytes) -> Tuple[Optional[bytes], bytes]:
     return (one complete message without the trailing b"\\n", leftover bytes),
     or (None, leftover) if the peer closed the connection first.
 
-    TODO 1: implement (you may share the code with the server/proxy in a
-    module of your own - just make sure everything you submit is in the ZIP).
+    TCP is a byte stream: one recv() may hold half a message or several, so
+    we keep reading until a b"\\n" delimiter shows up and hand back any extra
+    bytes as `leftover` for the next call.
     """
-    raise NotImplementedError("TODO 1: implement framing in recv_line()")
+    while True:
+        if b"\n" in buf:
+            line, leftover = buf.split(b"\n", 1)
+            return line, leftover
+        chunk = sock.recv(4096)
+        if not chunk:  # b"" -> the peer closed the connection
+            return None, buf
+        buf += chunk
 
 
 # ======================================================================
@@ -91,29 +99,52 @@ class Connection:
     def __init__(self, host: str, port: int, timeout: float = 10.0):
         # A real GPT call can take several seconds - do not make the timeout too small.
         self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.buf = b""
+        self.buf = b""        # bytes received but not yet consumed by recv_line()
+        self._closed = False  # makes close() idempotent
 
     def request(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
         Send `payload` as ONE framed message and return the ONE response dict.
         Return None if the connection was closed before a response arrived.
 
-        TODO 2:
-            * serialise + frame the message (same framing as send_json in server.py)
-            * sendall() it
-            * recv_line() the answer, remember to keep self.buf updated
-            * json.loads() the answer (what if the server sent garbage?)
-            * socket.timeout -> decide what to tell the user
+        On a timeout an error dict is returned AND the connection is closed:
+        a late answer would otherwise be read as the response to the NEXT
+        request and every later reply would be off by one.
         """
-        raise NotImplementedError("TODO 2: implement Connection.request()")
+        if self._closed:
+            return None
+        message = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            self.sock.sendall(message)
+            line, self.buf = recv_line(self.sock, self.buf)
+        except socket.timeout:
+            print("!! request timed out")
+            self.close()
+            return {"ok": False, "error": "Client timeout waiting for response"}
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return None
+
+        if line is None:  # the server / proxy closed the connection
+            return None
+        try:
+            return json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {"ok": False, "error": "Invalid JSON received from server"}
 
     def close(self) -> None:
         """
-        TODO 3: close cleanly. After this, the server's recv() must return b""
-        (it sees your FIN) so it can finish its loop. Look at socket.shutdown()
-        in addition to close(), and make sure closing twice does not crash.
+        Close cleanly: shutdown() sends our FIN right away (visible in
+        Wireshark), so the server's recv() returns b"" and its loop ends.
+        Safe to call more than once.
         """
-        raise NotImplementedError("TODO 3: implement Connection.close()")
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # the peer may already have closed / reset the connection
+        self.sock.close()
 
     # Allow `with Connection(...) as c:`
     def __enter__(self) -> "Connection":
@@ -145,17 +176,58 @@ MENU = """
 
 def interactive_loop(conn: Connection) -> None:
     """
-    TODO 4: implement the menu.
-        * read a choice, build the matching request with the builders above
-        * for 1) show PRESET_EXPRESSIONS numbered and let the user pick one
-        * send it over `conn` (the SAME connection every time) and print_response()
-        * loop until the user chooses q - then return so main() can close cleanly
-        * do not crash on empty input, a bad menu choice or Ctrl+C / Ctrl+D
-        * if request() returns None the other side closed the connection:
-          tell the user and stop (or reconnect - your choice, document it)
+    Menu loop. Every request goes over the SAME `conn` (persistent
+    connection). Returns on 'q', Ctrl+C / Ctrl+D, or when the other side
+    closes the connection (we stop rather than reconnect, so a server/proxy
+    shutdown is clearly visible to the user); main() then closes the socket.
     """
     use_cache = True
-    raise NotImplementedError("TODO 4: implement interactive_loop()")
+    try:
+        while True:
+            choice = input(MENU.format(cache=use_cache)).strip().lower()
+
+            if choice == "q":
+                break
+
+            if choice == "1":
+                for i, expr in enumerate(PRESET_EXPRESSIONS, start=1):
+                    print(f"  {i}) {expr}")
+                pick = input(f"choose 1-{len(PRESET_EXPRESSIONS)}: ").strip()
+                if not pick.isdigit() or not 1 <= int(pick) <= len(PRESET_EXPRESSIONS):
+                    print(f"!! please enter a number between 1 and {len(PRESET_EXPRESSIONS)}")
+                    continue
+                payload = build_calc_request(PRESET_EXPRESSIONS[int(pick) - 1], use_cache)
+
+            elif choice == "2":
+                expr = input("expression: ").strip()
+                if not expr:
+                    print("!! empty expression")
+                    continue
+                payload = build_calc_request(expr, use_cache)
+
+            elif choice == "3":
+                prompt = input("prompt: ").strip()
+                if not prompt:
+                    print("!! empty prompt")
+                    continue
+                payload = build_gpt_request(prompt, use_cache)
+
+            elif choice == "4":
+                use_cache = not use_cache
+                print(f"cache is now {'ON' if use_cache else 'OFF'}")
+                continue
+
+            else:
+                print("!! unknown choice - type 1, 2, 3, 4 or q")
+                continue
+
+            resp = conn.request(payload)
+            print_response(resp)
+            if resp is None:
+                print("!! the server/proxy closed the connection - exiting")
+                break
+    except (KeyboardInterrupt, EOFError):
+        print("\nbye")
 
 
 # ======================================================================

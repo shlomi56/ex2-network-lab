@@ -97,25 +97,35 @@ _ALLOWED_OPS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
     ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
     ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos,
-    # TODO 3: `not x` is ast.UnaryOp(op=ast.Not(), operand=x). Where does it belong?
+    # `not x` is a UnaryOp too (ast.Not); operator.not_ always returns a bool.
+    ast.Not: operator.not_,
 }
 
-# TODO 3: comparison operators. The AST classes are ast.Lt, ast.LtE, ast.Eq,
-# ast.NotEq, ast.Gt, ast.GtE and the matching functions live in `operator`
-# (operator.lt, operator.le, ...). Fill this dict in.
+# Comparison operators allowed inside ast.Compare. Anything not listed here
+# (`in`, `not in`, `is`, `is not`) is rejected with ValueError.
 _ALLOWED_CMP_OPS: Dict[type, Any] = {
-    # ast.Lt: operator.lt,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
 }
+
+# Safety limits (see safe_eval_expr / the ast.Pow guard below).
+MAX_EXPR_LEN = 1000       # characters
+MAX_POW_EXPONENT = 1000   # |exponent| above this is refused: 9**9**9 would freeze the CPU
 
 
 def _eval_node(node: ast.AST) -> Any:
     """Recursively evaluate a restricted AST node."""
     # --- numbers --------------------------------------------------------
     if isinstance(node, ast.Constant):
+        # bool is a subclass of int, so the literals True / False are accepted
+        # on purpose: they are useful in logical expressions (`True and 1 < 2`).
+        # Strings, bytes, None, complex numbers ... are rejected.
         if isinstance(node.value, (int, float)):
             return node.value
-        # Note: bool is a subclass of int, so `True` / `False` literals pass the
-        # check above. Decide whether you want that and document it.
         raise ValueError("illegal constant type")
 
     # --- named constants (pi, e) ---------------------------------------
@@ -129,30 +139,58 @@ def _eval_node(node: ast.AST) -> Any:
         return _ALLOWED_OPS[type(node.op)](_eval_node(node.operand))
 
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_OPS:
-        return _ALLOWED_OPS[type(node.op)](_eval_node(node.left), _eval_node(node.right))
+        left = _eval_node(node.left)
+        right = _eval_node(node.right)
+        # Safety guard: Python ints are unbounded, so `9**9**9` would try to
+        # build a number with ~370 million digits and hang this thread. Refuse
+        # huge exponents before computing anything.
+        if isinstance(node.op, ast.Pow) and abs(right) > MAX_POW_EXPONENT:
+            raise ValueError(f"exponent too large (|exponent| > {MAX_POW_EXPONENT})")
+        return _ALLOWED_OPS[type(node.op)](left, right)
 
     # --- function calls -------------------------------------------------
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCS:
             raise ValueError("illegal function call")
+        if node.keywords:  # e.g. max(1, key=...) - keyword arguments are not part of the language
+            raise ValueError("keyword arguments are not allowed")
         args = [_eval_node(a) for a in node.args]
         return _ALLOWED_FUNCS[node.func.id](*args)
 
-    # --- TODO 3: comparisons --------------------------------------------
-    # `1 < 2` is parsed into ast.Compare(left=1, ops=[Lt()], comparators=[2]).
-    # Python allows CHAINED comparisons: `1 < 2 < 3` is ONE Compare node with
-    # ops=[Lt(), Lt()] and comparators=[2, 3], meaning (1 < 2) and (2 < 3).
-    # Use _ALLOWED_CMP_OPS. Reject operators that are not in the dict.
+    # --- comparisons (including chained ones) --------------------------
+    # `1 < 2 < 3` is ONE Compare node: left=1, ops=[Lt, Lt], comparators=[2, 3],
+    # meaning (1 < 2) and (2 < 3). Like Python, each middle operand is
+    # evaluated once and evaluation stops at the first False link.
     if isinstance(node, ast.Compare):
-        raise NotImplementedError("TODO 3: comparisons are not supported yet")
+        # Validate every operator up front so `1 < 2 in x` is refused even
+        # though the first link alone would already decide the result.
+        for op in node.ops:
+            if type(op) not in _ALLOWED_CMP_OPS:
+                raise ValueError(f"illegal comparison operator {type(op).__name__}")
+        left = _eval_node(node.left)
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _eval_node(comparator)
+            if not _ALLOWED_CMP_OPS[type(op)](left, right):
+                return False
+            left = right
+        return True
 
-    # --- TODO 3: and / or -----------------------------------------------
-    # `a and b and c` is ONE ast.BoolOp(op=ast.And(), values=[a, b, c]).
-    # `a or b` is ast.BoolOp(op=ast.Or(), values=[a, b]).
-    # Decide (and document in protocol.md) whether you short-circuit like
-    # Python does, and what `1 and 2` should evaluate to.
+    # --- and / or ---------------------------------------------------------
+    # `a and b and c` is ONE BoolOp(op=And, values=[a, b, c]). We short-circuit
+    # exactly like Python, but always return a real bool (so `1 and 2` gives
+    # True, not 2) to keep the result type predictable - see protocol.md 3.3.
     if isinstance(node, ast.BoolOp):
-        raise NotImplementedError("TODO 3: and / or are not supported yet")
+        if isinstance(node.op, ast.And):
+            for value in node.values:
+                if not _eval_node(value):
+                    return False
+            return True
+        if isinstance(node.op, ast.Or):
+            for value in node.values:
+                if _eval_node(value):
+                    return True
+            return False
+        raise ValueError("illegal boolean operator")
 
     raise ValueError("illegal expression")
 
@@ -164,16 +202,33 @@ def safe_eval_expr(expr: str):
     Raises SyntaxError (cannot parse) or ValueError (parsed, but not allowed)
     - both are turned into an error response by handle_request().
 
-    TODO 4: the code below forces every result to float, so
-    `1 < 2` would come back as 1.0. Decide how a boolean result travels in
-    your protocol (JSON true/false? 1/0? a string?) and make sure calc
-    results of BOTH kinds are returned consistently. Document the choice.
+    Result type (protocol.md, section 3.3):
+        * comparison / logical expressions -> Python bool  -> JSON true / false
+        * arithmetic expressions           -> Python float -> JSON number
 
-    Edge cases worth a thought (the spec cannot list them all): very long
-    expressions, `9**9**9`, division by zero, sqrt(-1), empty string ...
+    Edge cases: empty and over-long expressions are refused here, huge
+    exponents in _eval_node(); division by zero (ZeroDivisionError),
+    sqrt(-1) (ValueError) and inf/nan results (OverflowError) all become
+    error responses in handle_request().
     """
+    if not expr.strip():
+        raise ValueError("empty expression")
+    if len(expr) > MAX_EXPR_LEN:
+        raise ValueError(f"expression too long (max {MAX_EXPR_LEN} characters)")
+
     tree = ast.parse(expr, mode="eval")
-    return float(_eval_node(tree.body))
+    result = _eval_node(tree.body)
+
+    # bool must be checked BEFORE the float conversion: bool is a subclass of
+    # int, so float(True) would silently turn a logical result into 1.0.
+    if isinstance(result, bool):
+        return result
+
+    num = float(result)
+    # inf / nan are not valid JSON numbers - report them as an error instead.
+    if not math.isfinite(num):
+        raise OverflowError("result is not a finite number")
+    return num
 
 
 # ======================================================================
@@ -208,20 +263,28 @@ def handle_request(msg: Dict[str, Any], cache: LRUCache) -> Dict[str, Any]:
         return make_error("Bad request: expected a JSON object")
 
     mode = msg.get("mode")
-    data = msg.get("data") or {}
-    options = msg.get("options") or {}
+    data = msg.get("data")
+    options = msg.get("options")
+    if options is None:
+        options = {}  # protocol.md: omitted options == {"cache": true}
+    if not isinstance(data, dict):
+        return make_error("Bad request: 'data' is required (JSON object)")
+    if not isinstance(options, dict):
+        return make_error("Bad request: 'options' must be a JSON object")
     use_cache = bool(options.get("cache", True))
 
-    started = time.time()
-    # Note: this key includes `options` as well. Is that the right choice?
-    # (You will face the same question in proxy.py - document your answer.)
-    cache_key = json.dumps(msg, sort_keys=True)
+    started = time.perf_counter()
+    # Canonical key: only mode + data (what is computed), never options (how
+    # caching behaves). sort_keys makes {"a":1,"b":2} == {"b":2,"a":1}.
+    cache_key = json.dumps({"mode": mode, "data": data}, sort_keys=True, ensure_ascii=False)
 
     if use_cache:
         hit = cache.get(cache_key)
+        # Compare with None, not truthiness: a cached result may be False or 0.0.
         if hit is not None:
-            took = int((time.time() - started) * 1000)
-            return {"ok": True, "result": hit, "meta": {"from_cache": True, "took_ms": took}}
+            took = int((time.perf_counter() - started) * 1000)
+            return {"ok": True, "result": hit,
+                    "meta": {"from_cache": True, "took_ms": took, "served_by": "server"}}
 
     try:
         if mode == "calc":
@@ -236,15 +299,18 @@ def handle_request(msg: Dict[str, Any], cache: LRUCache) -> Dict[str, Any]:
             result = call_gpt(prompt)
         else:
             return make_error(f"Bad request: unknown mode {mode!r}")
-    except NotImplementedError as e:
-        return make_error(f"Not implemented: {e}")
     except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, TypeError) as e:
         return make_error(f"Bad expression: {e}")
+    except RecursionError:
+        # e.g. "-" * 900 + "1": thousands of nested UnaryOp nodes.
+        return make_error("Bad expression: expression is nested too deeply")
 
-    took = int((time.time() - started) * 1000)
+    took = int((time.perf_counter() - started) * 1000)
+    # Only successful results reach this point, so errors are never cached.
     if use_cache:
         cache.set(cache_key, result)
-    return {"ok": True, "result": result, "meta": {"from_cache": False, "took_ms": took}}
+    return {"ok": True, "result": result,
+            "meta": {"from_cache": False, "took_ms": took, "served_by": "server"}}
 
 
 # ======================================================================
@@ -274,44 +340,61 @@ def recv_line(conn: socket.socket, buf: bytes) -> Tuple[Optional[bytes], bytes]:
     one message, or one-and-a-half messages (try sending two requests quickly
     and look at the capture). Never assume one send() == one recv().
 
-    TODO 1: implement.
-        * loop: if buf already contains b"\\n" -> split and return
-        * otherwise recv() more; b"" means the peer closed the connection
-        * think: what should happen when the peer closes while buf is NOT
-          empty (disconnect in the middle of a message)?
+    If the peer closes while `buf` still holds an incomplete message, we
+    return (None, buf); the caller logs it and discards the fragment.
     """
-    raise NotImplementedError("TODO 1: implement framing in recv_line()")
+    while True:
+        # A complete message may already be sitting in the buffer (e.g. two
+        # requests arrived in one recv()) - serve it before reading more.
+        if b"\n" in buf:
+            line, leftover = buf.split(b"\n", 1)
+            return line, leftover
+        chunk = conn.recv(4096)
+        if not chunk:  # b"" -> the peer sent FIN
+            return None, buf
+        buf += chunk
 
 
 def handle_client(conn: socket.socket, addr, cache: LRUCache) -> None:
     """
     Serve ONE client for the whole lifetime of its connection.
 
-    TODO 2: make this loop persistent and robust. Requirements:
-        * keep serving requests on the same socket until the client
-          disconnects (recv_line returns None) - do NOT close after one request
-        * malformed JSON  -> send a well-formed error response
-                             (decide: keep the connection open or close it?)
-        * unknown mode / bad expression -> handle_request() already returns an
-                             error dict, just send it
-        * disconnect in the middle of a message / socket errors -> never crash
-                             the thread, log something useful, clean up
-        * every request that reaches the server gets EXACTLY one response
+    * Persistent: keeps answering requests on the same socket until the
+      client closes it (recv_line returns None).
+    * Malformed JSON / invalid UTF-8: answered with an error response and the
+      connection stays OPEN, so the client can go on with valid requests.
+    * Every complete request line gets exactly one response.
+    * Socket errors (reset, broken pipe) end this connection only - they
+      never crash the server or other client threads.
     """
     print(f"[server] + connection from {addr}")
     buf = b""
     with conn:
-        while True:
-            line, buf = recv_line(conn, buf)
-            if line is None:
-                break  # client closed the connection
+        try:
+            while True:
+                line, buf = recv_line(conn, buf)
+                if line is None:
+                    if buf:
+                        # Peer closed in the middle of a message: there is no
+                        # complete request to answer, so drop the fragment.
+                        print(f"[server] ! {addr} disconnected mid-message, "
+                              f"discarding {len(buf)} byte(s)")
+                    break
 
-            # TODO 2: json.loads() raises json.JSONDecodeError / UnicodeDecodeError
-            # on bad input. Catch it and reply with make_error(...).
-            msg = json.loads(line.decode("utf-8"))
+                try:
+                    msg = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                    send_json(conn, make_error(f"Malformed JSON: {e}"))
+                    continue
 
-            resp = handle_request(msg, cache)
-            send_json(conn, resp)
+                try:
+                    resp = handle_request(msg, cache)
+                except Exception as e:  # last resort: still keep the 1-to-1 guarantee
+                    print(f"[server] ! unexpected error for {addr}: {e!r}")
+                    resp = make_error("Internal server error")
+                send_json(conn, resp)
+        except (ConnectionResetError, BrokenPipeError, OSError) as e:
+            print(f"[server] ! connection error with {addr}: {e}")
     print(f"[server] - connection from {addr} closed")
 
 
